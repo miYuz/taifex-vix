@@ -1,104 +1,110 @@
-# -*- coding: utf-8 -*-
-"""由主輸出 CSV 重建互動儀表板 HTML。
-
-    python -m taifex_vix.build_dashboard [輸出路徑]
-
-樣板放在 taifex_vix/dashboard/ 底下:
-    template_head.html  版面 + CSS + 靜態結構
-    template_tail.js    繪圖與互動邏輯
-資料每次從 vix_txo_daily.csv 重新產生後內嵌進去,所以圖永遠跟 CSV 同步。
-"""
+"""Generate the standalone TXO VIX page and the backwards-compatible data feed."""
+import csv
 import json
+import math
 import os
 import sys
-from datetime import datetime
+from pathlib import Path
+from datetime import datetime, timezone, timedelta
 
-import pandas as pd
+HERE = Path(__file__).resolve().parent
+TPL = HERE / "dashboard"
+DEFAULT_OUT = HERE / "vix_dashboard.html"
+TENORS = (7, 14, 30)
 
-if __package__ in (None, ""):
-    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    from taifex_vix import config, pipeline
-else:
-    from . import config, pipeline
 
-TPL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dashboard")
-DEFAULT_OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                           "vix_dashboard.html")
+def number(v):
+    if v is None or str(v).strip().lower() in ("", "none", "nan", "na", "<na>"):
+        return None
+    x = float(v)
+    return x if math.isfinite(x) else None
+
+
+def forward(r, n, m):
+    a, b = number(r[f"vix{n}"]), number(r[f"vix{m}"])
+    if a is None or b is None:
+        return None, "missing"
+    variance = (m*b*b - n*a*a)/(m-n)
+    if min(a, b) <= 0 or variance < 0:
+        return None, "invalid"
+    codes = [tuple(str(r.get(f"vix{k}_code{i}") or "") for i in (1, 2)) for k in (n, m)]
+    quality = "ok"
+    if any(r.get(f"vix{k}_mode") == "extrap" for k in (n, m)):
+        quality = "extrap"
+    elif all(codes[0]) and codes[0] == codes[1]:
+        quality = "shared"
+    elif max(number(r.get(f"vix{k}_span")) or 0 for k in (n, m)) >= 21:
+        quality = "wide"
+    return math.sqrt(variance), quality
+
+
+def make_payload(rows):
+    rows = sorted(rows, key=lambda r: str(r["trade_date"]))
+    if not rows:
+        raise ValueError("empty daily data")
+    dates = [str(r["trade_date"])[:10] for r in rows]
+    if len(set(dates)) != len(dates):
+        raise ValueError("duplicate trading dates")
+    for date in dates:
+        datetime.strptime(date, "%Y-%m-%d")
+    px = [number(r.get("close_0050")) for r in rows]
+    # Correct legacy close-ratio adjustment for display only. A true 4:1 series is unchanged.
+    if "2025-06-10" in dates and "2025-06-18" in dates:
+        before, after = (px[dates.index(day)] for day in ("2025-06-10", "2025-06-18"))
+        if all(x is not None and abs(x - 47.57) < 1e-7 for x in (before, after)):
+            px = [round(x * (188.65 / 4) / 47.57, 6)
+                  if x is not None and d < "2025-06-18" else x for x, d in zip(px, dates)]
+    data = {"d": dates, "px": px, "schema": "txo-vix-3",
+            "ba": [number(r.get("ba_ratio")) for r in rows],
+            "built": datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M")}
+    for k in TENORS:
+        data[f"v{k}"] = [number(r[f"vix{k}"]) for r in rows]
+        data[f"m{k}"] = [str(r.get(f"vix{k}_mode") or "") for r in rows]
+        data[f"s{k}"] = [number(r.get(f"vix{k}_span")) for r in rows]
+    for n, m in [(7, 14), (14, 30)]:
+        v, q = zip(*(forward(r, n, m) for r in rows))
+        data[f"f{n}"] = list(v)
+        data[f"q{n}"] = list(q)
+    data["source"] = ["public_daily" if r.get("source") == "public_daily" else "txo" for r in rows]
+    if not any(data[f"v{k}"][-1] is not None for k in TENORS):
+        raise ValueError("no valid VIX on latest date")
+    return data
 
 
 def build_payload(df):
-    """主輸出 DataFrame → 給前端的精簡 payload。
-
-    刻意不含官方 30 天 VIX:圖上沒有畫它(只作引擎校準,結果寫在 README),
-    而且期交所只留最近 3 個月 —— 本機有快取、CI 沒有,會讓同樣的資料
-    產生不同的 HTML,每天冒出無意義的 commit。
-    """
-    df = df.sort_values("trade_date").reset_index(drop=True)
-
-    def col(c, nd=2):
-        if c not in df.columns:
-            return [None] * len(df)
-        return [None if pd.isna(v) else round(float(v), nd) for v in df[c]]
-
-    def icol(c):
-        if c not in df.columns:
-            return [None] * len(df)
-        return [None if pd.isna(v) else int(v) for v in df[c]]
+    return make_payload(df.to_dict("records"))
 
 
-    return {
-        "d": [d.strftime("%Y-%m-%d") for d in df.trade_date],
-        "v7": col("vix7"), "v14": col("vix14"), "v30": col("vix30"),
-        "m7": [str(x) for x in df.get("vix7_mode", pd.Series([""] * len(df)))],
-        "m14": [str(x) for x in df.get("vix14_mode", pd.Series([""] * len(df)))],
-        "s7": icol("vix7_span"), "s14": icol("vix14_span"),
-        "ba": col("ba_ratio", 3), "px": col("close_0050"),
-    }
+def generate(csv_file, out_path, verbose=True):
+    with open(csv_file, encoding="utf-8-sig", newline="") as f:
+        payload = make_payload(csv.DictReader(f))
+    head = (TPL / "template_head.html").read_text(encoding="utf-8-sig")
+    tail = (TPL / "template_tail.js").read_text(encoding="utf-8-sig")
+    blob = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).replace("<", "\\u003c")
+    html = head + "\n<script>\nlet DATA = " + blob + ";\n" + tail + "\n</script>\n</body></html>\n"
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    for file, text in ((out.with_name("data.json"), blob), (out, html)):
+        tmp = file.with_name(file.name + ".tmp")
+        tmp.write_bytes(text.encode("utf-8"))
+        os.replace(tmp, file)
+    if verbose:
+        print(f"TXO VIX | {len(payload['d'])} sessions through {payload['d'][-1]} | {out}")
+    return str(out)
 
 
 def build(out_path=None, verbose=True):
-    out_path = out_path or DEFAULT_OUT
-    df = pipeline.load_output()
-    if df.empty:
-        raise RuntimeError("主輸出是空的,請先跑 backfill / daily")
-    df["trade_date"] = pd.to_datetime(df["trade_date"])
-
-    payload = build_payload(df)
-    payload["built"] = datetime.now().strftime("%Y-%m-%d %H:%M")
-
-    head = open(os.path.join(TPL_DIR, "template_head.html"),
-                encoding="utf-8").read()
-    tail = open(os.path.join(TPL_DIR, "template_tail.js"),
-                encoding="utf-8").read()
-
-    blob = json.dumps(payload, separators=(",", ":"))
-
-    # 資料同時寫成獨立檔:頁面執行時會用 no-store 抓它。
-    # GitHub Pages 對 HTML 送 Cache-Control: max-age=600,只靠內嵌的話
-    # 使用者會被快取的舊頁面卡住看不到當天資料。
-    data_path = os.path.join(os.path.dirname(os.path.abspath(out_path)),
-                             "data.json")
-    with open(data_path, "w", encoding="utf-8") as f:
-        f.write(blob)
-
-    # 內嵌一份當備援:離線或用 file:// 直接開檔時 fetch 會失敗,照樣能看
-    html = (head + "\n<script>\nlet DATA = " + blob + ";\n" + tail +
-            "\n</" + "script>\n")
-    with open(out_path, "w", encoding="utf-8") as f:
-        f.write(html)
-    if verbose:
-        print(f"儀表板已重建: {out_path}  ({len(html):,} bytes, "
-              f"{len(df)} 個交易日, 最後 {df.trade_date.max():%Y-%m-%d})")
-        print(f"資料檔: {data_path}  ({len(blob):,} bytes)")
-    return out_path
-
+    if __package__:
+        from . import config
+    else:
+        sys.path.insert(0, str(HERE.parent))
+        from taifex_vix import config
+    return generate(config.OUT_CSV, out_path or DEFAULT_OUT, verbose)
 
 
 def main(argv=None):
-    argv = argv or sys.argv[1:]
-    if not config.SSL_OK:
-        print(f"[warn] {config.SSL_NOTE}")
-    build(argv[0] if argv else None)
+    args = sys.argv[1:] if argv is None else argv
+    build(args[0] if args else None)
     return 0
 
 
